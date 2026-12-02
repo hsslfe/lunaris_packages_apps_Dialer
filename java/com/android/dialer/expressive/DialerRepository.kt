@@ -26,7 +26,6 @@ import android.provider.BlockedNumberContract.BlockedNumbers
 import android.provider.ContactsContract
 import android.provider.ContactsContract.CommonDataKinds.Phone
 import android.telecom.PhoneAccountHandle
-import android.telephony.PhoneNumberUtils
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
@@ -42,7 +41,9 @@ data class Person(val id: Long, val lookupKey: String, val name: String, val num
 }
 data class DialerData(val people: List<Person> = emptyList(), val calls: List<RecentCall> = emptyList(),
     val contactsAllowed: Boolean = false, val callsAllowed: Boolean = false,
-    val recentGroups: List<RecentCallGroup> = groupConsecutiveCalls(calls))
+    val recentGroups: List<RecentCallGroup> = groupConsecutiveCalls(calls),
+    val contactNamesByNumber: Map<String, String> = emptyMap(),
+    val contactCountryIso: String = "")
 internal data class NumberBlockState(val blocked: Boolean, val available: Boolean)
 
 class DialerRepository(private val context: Context) {
@@ -58,6 +59,7 @@ class DialerRepository(private val context: Context) {
             ?: Locale.getDefault().country).uppercase(Locale.ROOT)
         val numberKeys = mutableMapOf<String, String>()
         val contactNames = mutableMapOf<String, String>()
+        val ambiguousNames = mutableSetOf<String>()
         val simNumbers = mutableMapOf<PhoneAccountHandle, Int?>()
         if (contactsAllowed) context.contentResolver.query(Phone.CONTENT_URI,
             arrayOf(Phone.CONTACT_ID, Phone.LOOKUP_KEY, Phone.DISPLAY_NAME_PRIMARY, Phone.NUMBER,
@@ -70,8 +72,14 @@ class DialerRepository(private val context: Context) {
                 val contactId = cursor.getLong(0)
                 val numberKey = recentNumberKey(number, country).ifBlank { number }
                 val name = cursor.getString(2).orEmpty()
-                if (numberKey.isNotBlank() && name.isNotBlank()) {
-                    contactNames.putIfAbsent(numberKey, name)
+                if (numberKey.isNotBlank() && name.isNotBlank() && name != number &&
+                    numberKey !in ambiguousNames) {
+                    val previous = contactNames[numberKey]
+                    if (previous == null || previous == name) contactNames[numberKey] = name
+                    else {
+                        contactNames.remove(numberKey)
+                        ambiguousNames.add(numberKey)
+                    }
                 }
                 if (!numberKeysByContact.getOrPut(contactId) { mutableSetOf() }.add(numberKey)) continue
                 people += Person(contactId, cursor.getString(1).orEmpty(),
@@ -90,22 +98,16 @@ class DialerRepository(private val context: Context) {
                     simNumbers[it]
                 }
                 val identity = CarrierCallIdentityStore.get(context, number, account)
-                val numberKey = numberKeys.getOrPut(number) { recentNumberKey(number, country) }
-                val presentation = cursor.getInt(6)
-                val contactName = if (presentation == Calls.PRESENTATION_ALLOWED) {
-                    contactNames[numberKey.ifBlank { number }] ?: if (!PhoneNumberUtils.isUriNumber(number)) {
-                        contactNames[PhoneNumberUtils.extractNetworkPortion(numberKey)]
-                    } else null
-                } else null
-                calls += RecentCall(cursor.getLong(0), contactName ?: cursor.getString(1).orEmpty(), number,
-                    cursor.getLong(3), cursor.getLong(4), cursor.getInt(5), presentation,
-                    numberKey, simNumber,
+                calls += RecentCall(cursor.getLong(0), cursor.getString(1).orEmpty(), number,
+                    cursor.getLong(3), cursor.getLong(4), cursor.getInt(5), cursor.getInt(6),
+                    numberKeys.getOrPut(number) { recentNumberKey(number, country) }, simNumber,
                     identity.getSpamStatus(), identity.getVerificationStatus())
             }
         }
         calls += VoipCallHistory.load(context)
         calls.sortByDescending { it.date }
-        DialerData(people.distinctBy { it.id to it.number }, calls, contactsAllowed, callsAllowed)
+        DialerData(people.distinctBy { it.id to it.number }, calls, contactsAllowed, callsAllowed,
+            contactNamesByNumber = contactNames, contactCountryIso = country)
     }
     private fun resolveSimNumber(account: PhoneAccountHandle): Int? {
         if (!has(Manifest.permission.READ_PHONE_STATE)) return null
