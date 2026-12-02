@@ -26,6 +26,7 @@ import android.provider.BlockedNumberContract.BlockedNumbers
 import android.provider.ContactsContract
 import android.provider.ContactsContract.CommonDataKinds.Phone
 import android.telecom.PhoneAccountHandle
+import android.telephony.PhoneNumberUtils
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
@@ -98,9 +99,16 @@ class DialerRepository(private val context: Context) {
                     simNumbers[it]
                 }
                 val identity = CarrierCallIdentityStore.get(context, number, account)
-                calls += RecentCall(cursor.getLong(0), cursor.getString(1).orEmpty(), number,
-                    cursor.getLong(3), cursor.getLong(4), cursor.getInt(5), cursor.getInt(6),
-                    numberKeys.getOrPut(number) { recentNumberKey(number, country) }, simNumber,
+                val numberKey = numberKeys.getOrPut(number) { recentNumberKey(number, country) }
+                val presentation = cursor.getInt(6)
+                val contactName = if (presentation == Calls.PRESENTATION_ALLOWED) {
+                    contactNames[numberKey.ifBlank { number }] ?: if (!PhoneNumberUtils.isUriNumber(number)) {
+                        contactNames[PhoneNumberUtils.extractNetworkPortion(numberKey)]
+                    } else null
+                } else null
+                calls += RecentCall(cursor.getLong(0), contactName ?: cursor.getString(1).orEmpty(), number,
+                    cursor.getLong(3), cursor.getLong(4), cursor.getInt(5), presentation,
+                    numberKey, simNumber,
                     identity.getSpamStatus(), identity.getVerificationStatus())
             }
         }
